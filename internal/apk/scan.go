@@ -2,7 +2,6 @@ package apk
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -20,12 +19,19 @@ const (
 	overlapSize      = 4 << 10  // overlap agar pola yang terpotong batas potongan tetap tertangkap
 	maxEntryBytes    = 1 << 30  // batas pemindaian per entri (1 GiB) sebagai pelindung terhadap zip bomb
 	maxManifestBytes = 8 << 20  // batas ukuran AndroidManifest.xml yang dimuat ke memori untuk diurai
+	maxDEXBytes      = 64 << 20 // batas ukuran classes*.dex yang dimuat ke memori untuk diurai
 	manifestName     = "AndroidManifest.xml"
-	maxDEXBytes      = 64 << 20
 )
 
 // Analyze membuka berkas APK dari disk secara read-only lalu memindainya.
 func Analyze(ctx context.Context, path string) (*models.APKReport, error) {
+	return AnalyzeWithProgress(ctx, path, nil)
+}
+
+// AnalyzeWithProgress sama seperti Analyze, dan mengirim event "entry" setiap satu entri selesai.
+// ch boleh nil.
+func AnalyzeWithProgress(ctx context.Context, path string, ch chan<- models.ProgressEvent) (*models.APKReport, error) {
+	emitProgress(ch, models.ProgressEvent{Stage: "hash", Done: 0, Total: 1, Message: "menghitung hash"})
 	hs, err := computeHashes(ctx, path)
 	if err != nil {
 		return nil, err
@@ -37,7 +43,7 @@ func Analyze(ctx context.Context, path string) (*models.APKReport, error) {
 	defer zr.Close()
 
 	rep := newReport(path, hs)
-	if err := scanZip(ctx, &zr.Reader, rep); err != nil {
+	if err := scanZipProgress(ctx, &zr.Reader, rep, ch); err != nil {
 		return nil, err
 	}
 	return rep, nil
@@ -54,14 +60,27 @@ func newReport(file string, hs Hashes) *models.APKReport {
 	}
 }
 
-// scanZip memindai seluruh entri zr secara paralel dan mengisi temuan pada rep.
-// Sumber zr bisa berkas di disk atau buffer di memori.
+// scanZip memindai seluruh entri zr tanpa laporan progres.
 func scanZip(ctx context.Context, zr *zip.Reader, rep *models.APKReport) error {
+	return scanZipProgress(ctx, zr, rep, nil)
+}
+
+// scanZipProgress memindai seluruh entri zr secara paralel dan mengisi temuan pada rep.
+// Setiap entri yang selesai dilaporkan sebagai event "entry" ke ch (boleh nil).
+func scanZipProgress(ctx context.Context, zr *zip.Reader, rep *models.APKReport, ch chan<- models.ProgressEvent) error {
 	agg := newAggregator()
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
 	)
+
+	total := 0
+	for _, f := range zr.File {
+		if !f.FileInfo().IsDir() {
+			total++
+		}
+	}
+	emitProgress(ch, models.ProgressEvent{Stage: "entry", Done: 0, Total: total, Message: "memindai entri"})
 
 	jobs := make(chan *zip.File)
 	workers := min(max(runtime.NumCPU(), 1), 8)
@@ -86,7 +105,9 @@ func scanZip(ctx context.Context, zr *zip.Reader, rep *models.APKReport) error {
 				if warn != "" {
 					rep.Errors = append(rep.Errors, warn)
 				}
+				done := rep.EntriesScanned + len(rep.Errors)
 				mu.Unlock()
+				emitProgress(ch, models.ProgressEvent{Stage: "entry", Done: done, Total: total, Message: f.Name})
 			}
 		}()
 	}
@@ -114,7 +135,8 @@ feed:
 }
 
 // scanEntry membuka satu entri ZIP. AndroidManifest.xml diurai lewat parser AXML,
-// entri lain dipindai sebagai aliran. Mengembalikan jumlah byte, peringatan (jika ada), dan error.
+// classes*.dex diurai lewat parser DEX, dan entri lain dipindai sebagai aliran.
+// Mengembalikan jumlah byte, peringatan (jika ada), dan error.
 func scanEntry(ctx context.Context, f *zip.File, agg *aggregator) (int64, string, error) {
 	rc, err := f.Open()
 	if err != nil {
@@ -162,72 +184,6 @@ func scanManifest(ctx context.Context, name string, r io.Reader, agg *aggregator
 	return int64(len(data)), warn, nil
 }
 
-// scanStream memindai pembacaan secara bertahap dengan sliding window.
-// Memori yang dipakai konstan (sekitar chunkSize+overlapSize) tanpa bergantung pada ukuran entri.
-func scanStream(ctx context.Context, name string, r io.Reader, agg *aggregator) (int64, error) {
-	buf := make([]byte, chunkSize)
-	window := make([]byte, 0, chunkSize+overlapSize)
-	var total int64
-
-	for {
-		n, rerr := r.Read(buf)
-		if n > 0 {
-			total += int64(n)
-			window = append(window, buf[:n]...)
-			scanWindow(name, window, agg)
-			if len(window) > overlapSize {
-				window = append(window[:0], window[len(window)-overlapSize:]...)
-			}
-		}
-		if rerr == io.EOF {
-			return total, nil
-		}
-		if rerr != nil {
-			return total, fmt.Errorf("baca %s: %w", name, rerr)
-		}
-		if err := ctx.Err(); err != nil {
-			return total, err
-		}
-	}
-}
-
-// scanWindow menjalankan seluruh rule pada tampilan raw dan tampilan UTF-16LE yang dinarrow.
-func scanWindow(entry string, w []byte, agg *aggregator) {
-	views := [2][]byte{w, narrowUTF16LE(w)}
-	for _, v := range views {
-		for i := range rules {
-			r := &rules[i]
-			if r.category == "dangerous_permission" && entry != manifestName {
-				continue // izin hanya diambil dari AndroidManifest.xml
-			}
-			for _, m := range r.re.FindAll(v, -1) {
-				if val, ok := r.accept(string(m)); ok {
-					agg.add(r.category, r.severity, val, entry)
-				}
-			}
-		}
-	}
-}
-
-// narrowUTF16LE mengambil karakter ASCII dari pola UTF-16LE (ASCII diikuti 0x00).
-// Format ini dipakai AndroidManifest.xml biner (AXML) untuk menyimpan string.
-func narrowUTF16LE(b []byte) []byte {
-	out := make([]byte, 0, len(b)/2+1)
-	for i := 0; i < len(b); {
-		if i+1 < len(b) && b[i+1] == 0 && b[i] >= 0x20 && b[i] < 0x7f {
-			out = append(out, b[i])
-			i += 2
-			continue
-		}
-		out = append(out, '\n')
-		i++
-	}
-	return out
-}
-
-// bytesReader dipakai untuk menguji scanManifest dengan buffer di memori.
-var _ = bytes.NewReader
-
 // isDEXEntry mengenali classes.dex, classes2.dex, dan seterusnya di root APK.
 func isDEXEntry(name string) bool {
 	return strings.HasPrefix(name, "classes") && strings.HasSuffix(name, ".dex") && !strings.Contains(name, "/")
@@ -260,4 +216,68 @@ func scanDEX(ctx context.Context, name string, r io.Reader, agg *aggregator) (in
 
 	scanWindow(name, data, agg)
 	return int64(len(data)), warn, nil
+}
+
+// scanStream memindai pembacaan secara bertahap dengan sliding window.
+// Memori yang dipakai konstan (sekitar chunkSize+overlapSize) tanpa bergantung pada ukuran entri.
+func scanStream(ctx context.Context, name string, r io.Reader, agg *aggregator) (int64, error) {
+	buf := make([]byte, chunkSize)
+	window := make([]byte, 0, chunkSize+overlapSize)
+	var total int64
+
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			window = append(window, buf[:n]...)
+			scanWindow(name, window, agg)
+			if len(window) > overlapSize {
+				window = append(window[:0], window[len(window)-overlapSize:]...)
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, fmt.Errorf("baca %s: %w", name, rerr)
+		}
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+	}
+}
+
+// scanWindow menjalankan seluruh rule pada tampilan raw dan tampilan UTF-16LE yang dinarrow.
+// Aturan izin berbahaya hanya berlaku untuk AndroidManifest.xml.
+func scanWindow(entry string, w []byte, agg *aggregator) {
+	views := [2][]byte{w, narrowUTF16LE(w)}
+	for _, v := range views {
+		for i := range rules {
+			r := &rules[i]
+			if r.category == "dangerous_permission" && entry != manifestName {
+				continue
+			}
+			for _, m := range r.re.FindAll(v, -1) {
+				if val, ok := r.accept(string(m)); ok {
+					agg.add(r.category, r.severity, val, entry)
+				}
+			}
+		}
+	}
+}
+
+// narrowUTF16LE mengambil karakter ASCII dari pola UTF-16LE (ASCII diikuti 0x00).
+// Format ini dipakai AndroidManifest.xml biner (AXML) untuk menyimpan string.
+func narrowUTF16LE(b []byte) []byte {
+	out := make([]byte, 0, len(b)/2+1)
+	for i := 0; i < len(b); {
+		if i+1 < len(b) && b[i+1] == 0 && b[i] >= 0x20 && b[i] < 0x7f {
+			out = append(out, b[i])
+			i += 2
+			continue
+		}
+		out = append(out, '\n')
+		i++
+	}
+	return out
 }
