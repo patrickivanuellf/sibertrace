@@ -154,6 +154,9 @@ func acceptExternalURL(raw string) (string, bool) {
 // acceptOnionURL meloloskan alamat Tor. Ini dilaporkan sebagai informasi, bukan C2.
 func acceptOnionURL(raw string) (string, bool) {
 	s, host := hostOf(raw)
+	if strings.HasPrefix(host, "foobar.") || strings.HasPrefix(host, "example.") {
+		return "", false
+	}
 	if strings.HasSuffix(host, ".onion") {
 		return s, true
 	}

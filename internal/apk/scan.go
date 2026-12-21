@@ -8,6 +8,7 @@ import (
 	"io"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ const (
 	maxEntryBytes    = 1 << 30  // batas pemindaian per entri (1 GiB) sebagai pelindung terhadap zip bomb
 	maxManifestBytes = 8 << 20  // batas ukuran AndroidManifest.xml yang dimuat ke memori untuk diurai
 	manifestName     = "AndroidManifest.xml"
+	maxDEXBytes      = 64 << 20
 )
 
 // Analyze membuka berkas APK dari disk secara read-only lalu memindainya.
@@ -123,6 +125,9 @@ func scanEntry(ctx context.Context, f *zip.File, agg *aggregator) (int64, string
 	if f.Name == manifestName {
 		return scanManifest(ctx, f.Name, rc, agg)
 	}
+	if isDEXEntry(f.Name) {
+		return scanDEX(ctx, f.Name, rc, agg)
+	}
 	n, err := scanStream(ctx, f.Name, io.LimitReader(rc, maxEntryBytes), agg)
 	return n, "", err
 }
@@ -222,3 +227,37 @@ func narrowUTF16LE(b []byte) []byte {
 
 // bytesReader dipakai untuk menguji scanManifest dengan buffer di memori.
 var _ = bytes.NewReader
+
+// isDEXEntry mengenali classes.dex, classes2.dex, dan seterusnya di root APK.
+func isDEXEntry(name string) bool {
+	return strings.HasPrefix(name, "classes") && strings.HasSuffix(name, ".dex") && !strings.Contains(name, "/")
+}
+
+// scanDEX mengurai classes*.dex secara struktural, lalu mencocokkan referensi method
+// dengan daftar API berbahaya. Pemindaian byte tetap dijalankan sebagai pelengkap.
+// Jika parser gagal, peringatan dicatat dan pemindaian byte tetap berjalan.
+func scanDEX(ctx context.Context, name string, r io.Reader, agg *aggregator) (int64, string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxDEXBytes+1))
+	if err != nil {
+		return 0, "", fmt.Errorf("baca dex: %w", err)
+	}
+	if len(data) > maxDEXBytes {
+		return 0, "", fmt.Errorf("dex melebihi %d byte", maxDEXBytes)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
+
+	var warn string
+	info, perr := ParseDEX(data)
+	if perr != nil {
+		warn = fmt.Sprintf("%s: parser DEX gagal, memakai pemindaian byte saja: %v", name, perr)
+	} else {
+		for _, a := range matchDangerousAPIs(info.MethodRefs) {
+			agg.add(a.category, a.severity, a.ref, name)
+		}
+	}
+
+	scanWindow(name, data, agg)
+	return int64(len(data)), warn, nil
+}
