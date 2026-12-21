@@ -67,6 +67,11 @@ var permissionNames = map[string]string{
 
 // categoryMitre memetakan kategori indikator jaringan ke teknik MITRE ATT&CK Enterprise.
 var categoryMitre = map[string][]string{
+	"api_sms_send":              {"T1582 SMS Control"},
+	"api_package_install":       {"T1407 Download New Code at Runtime"},
+	"api_accessibility_control": {"T1417 Input Capture"},
+	"api_device_admin":          {"T1401 Device Lock"},
+	"api_sms_read":              {"T1412 Capture SMS Messages"},
 	"telegram_bot_token": {
 		"T1041 Exfiltration Over C2 Channel",
 		"T1071.001 Application Layer Protocol: Web Protocols",
