@@ -1,93 +1,148 @@
 # SiberTrace
 
-CLI triase infrastruktur URL dan analisis statis APK untuk investigasi forensik, dengan chain of custody yang bisa diverifikasi.
+[![Go Version](https://shields.io)](https://go.dev)
+[![Zero Dependencies](https://shields.io)](#instalasi--build)
+[![License](https://shields.io)](LICENSE)
+[![Status](https://shields.io)](#batasan--catatan-teknis)
 
-> **Status: prototipe.** Belum divalidasi terhadap dataset sampel terverifikasi. Gunakan sebagai alat bantu analis, bukan satu-satunya dasar keputusan.
+**SiberTrace** adalah perangkat baris perintah (CLI) dan antarmuka terminal interaktif (TUI) berkinerja tinggi untuk **triase infrastruktur URL** dan **analisis statis APK** dalam investigasi forensik digital. Dirancang sebagai *first-responder triage tool* tanpa dependensi eksternal, SiberTrace menjaga integritas barang bukti sejak detik pertama melalui mekanisme *chain of custody* kriptografis.
 
-## Fitur
+> ⚠️ **Catatan Status (Prototipe):** Kalibrasi skor risiko dan pemetaan MITRE ATT&CK masih dalam tahap pengembangan serta belum divalidasi terhadap *dataset* sampel terverifikasi. Gunakan hasil pemindaian sebagai alat bantu triase analis, bukan sebagai satu-satunya dasar vonis forensik.
 
-**Triase URL**
-- Resolusi DNS (A, AAAA, CNAME, NS, MX, TXT) secara paralel.
-- Rantai redirect HTTP manual, maksimal 5 hop, dengan status, `Server`, dan `X-Powered-By` per hop.
-- Sertifikat TLS: subject, issuer, masa berlaku, dan status kepercayaan.
-- Geolokasi dan ASN melalui ip-api.com (tanpa API key).
+---
 
-**Analisis statis APK**
-- Hash MD5 dan SHA-256 barang bukti sebelum pemindaian.
-- Pemindaian ZIP secara streaming dengan sliding window, memori konstan per entri.
-- Izin berbahaya dibaca dari `AndroidManifest.xml` melalui parser AXML (format biner Android).
-- Indikator lain: token dan endpoint Telegram Bot, URL eksternal, IPv4 publik tertanam, dan nomor telepon Indonesia.
-- Pemetaan MITRE ATT&CK (Enterprise dan Mobile) untuk setiap indikator dan izin.
-- Skor risiko 0–100 dengan batas per sumbu, sehingga banyaknya URL tidak otomatis menjadi skor maksimal.
+## Daftar Isi
+- [Fitur Utama](#fitur-utama)
+- [Arsitektur Proyek](#arsitektur-proyek)
+- [Instalasi & Build](#instalasi--build)
+- [Panduan Penggunaan](#panduan-penggunaan)
+- [Pengujian (Testing)](#pengujian-testing)
+- [Batasan & Catatan Teknis](#batasan--catatan-teknis)
+- [Keamanan & Etika Penggunaan](#keamanan--etika-penggunaan)
+- [Lisensi](#lisensi)
 
-**Arsip ZIP terenkripsi**
-- ZipCrypto dan WinZip AES-256 didukung.
-- Percobaan password berurutan: `--password`, lalu `infected`, `malware`, `virus`.
-- Payload dimuat ke memori (batas 100 MB) dan tidak ditulis ke disk.
-- Password disensor di log audit dan tidak pernah masuk ke laporan.
+---
 
-**Chain of custody**
-- Setiap eksekusi dicatat ke `~/.sibertrace/audit.jsonl` dengan hash berantai (`prev_hash` dan `entry_hash`).
-- Setiap laporan mendapat sidecar `<laporan>.custody.json` berisi SHA-256, run ID, dan referensi entri audit.
-- Perintah `verify` memeriksa isi laporan dan keutuhan rantai log.
+## Fitur Utama
 
-**Dashboard TUI**
-- Layar penuh dengan tab indikator, izin/DNS, audit chain, dan timeline.
-- Pencarian, sortir, filter severity, pengelompokan per host, pivot, serta ekspor Markdown atau CSV.
+### 1. Triase Infrastruktur URL
+* **Resolusi DNS Paralel:** Mengambil catatan `A`, `AAAA`, `CNAME`, `NS`, `MX`, dan `TXT` secara bersamaan.
+* **Pelacakan Rantai Redirect:** Mengikuti pengalihan HTTP manual hingga maksimal 5 *hop* dengan mencatat kode status, *header* `Server`, dan `X-Powered-By` di setiap lompatan.
+* **Inspeksi Sertifikat TLS:** Mengekstrak informasi *subject*, *issuer*, masa berlaku, dan status kepercayaan sertifikat.
+* **Geolokasi & ASN:** Pemetaan lokasi server dan *Autonomous System Number* melalui layanan [ip-api.com](http://ip-api.com) (tanpa memerlukan *API key*).
 
-## Batasan
+### 2. Analisis Statis APK & Arsip Terenkripsi
+* **Hashing Barang Bukti Awal:** Menghitung *hash* MD5 dan SHA-256 berkas secara otomatis sebelum proses pemindaian dimulai.
+* **Pemindaian Streaming Efisien:** Memindai isi kontainer ZIP menggunakan *sliding window* dengan penggunaan memori konstan per entri.
+* **Parser AXML Biner Asli:** Membaca deklarasi izin berbahaya langsung dari struktur biner `AndroidManifest.xml` tanpa mengandalkan pustaka pihak ketiga.
+* **Deteksi Indikator Lokal & C2:** Mengekstrak token dan *endpoint* Bot Telegram, URL eksternal, alamat IPv4 publik tertanam, serta pola nomor telepon Indonesia.
+* **Pemetaan MITRE ATT&CK:** Mengaitkan setiap izin dan indikator berbahaya ke matriks taktik/teknik **MITRE ATT&CK (Enterprise & Mobile)**.
+* **Skor Risiko Terbobot (0–100):** Menggunakan pembatasan skor per sumbu (*axis-capped scoring*) agar kemunculan ratusan URL normal tidak langsung memicu skor bahaya maksimal.
+* **Dekripsi ZIP di Memori:** Mendukung arsip terenkripsi **ZipCrypto** dan **WinZip AES-256** (batas *payload* 100 MB di RAM tanpa menyentuh *disk*). Mencoba kata sandi dari argumen `--password` secara berurutan, diikuti kata sandi standar sampel malware (`infected`, `malware`, `virus`), serta menyensor kata sandi dari seluruh log dan laporan.
 
-- Arsip **7z tidak didukung**. Hanya ZIP (ZipCrypto dan WinZip AES).
-- String yang **dienkripsi, dipecah, atau dibangun saat runtime tidak terdeteksi**. Analisis statis ini tidak menjalankan kode.
-- **Parser DEX belum ada.** `classes.dex` masih dipindai dengan regex pada byte mentah, sehingga bisa menghasilkan false positive.
-- Pemetaan MITRE dan bobot skor **belum dikalibrasi** terhadap dataset. Verifikasi manual sebelum dipakai di laporan resmi.
-- Geolokasi bergantung pada ip-api.com, yang gratis hanya untuk penggunaan non-komersial dan memakai HTTP.
-- Klaim kompatibilitas dekripsi ZIP masih perlu diuji dengan arsip buatan `zip` dan `7z` sungguhan.
+### 3. Chain of Custody Kriptografis
+* **Log Audit Berantai Hash:** Setiap eksekusi perintah dicatat ke `~/.sibertrace/audit.jsonl` dengan tautan kriptografis (`prev_hash` dan `entry_hash`) sehingga manipulasi baris log dapat langsung terdeteksi.
+* **Berkas Sidecar Bukti:** Setiap laporan yang diekspor dilengkapi berkas `<laporan>.custody.json` yang memuat SHA-256 laporan, *Run ID*, dan referensi entri log audit.
 
-## Build
+### 4. Dashboard TUI Interaktif
+* Antarmuka layar penuh berbasis terminal yang dilengkapi tab **Indikator**, **Izin/DNS**, **Audit Chain**, dan **Timeline**.
+* Mendukung fitur pencarian langsung, pengurutan, filter tingkat keparahan (*severity*), pengelompokan per *host*, *pivoting*, serta ekspor instan ke format **Markdown** atau **CSV**.
 
+---
+
+## Arsitektur Proyek
+
+SiberTrace dibangun menggunakan struktur standar Go tanpa dependensi eksternal (*zero external dependencies*):
+
+```text
+sibertrace/
+├── cmd/sibertrace/        # Entry point CLI & routing sub-perintah (url, apk, tui, verify)
+├── internal/
+│   ├── scanner/           # Mesin resolusi DNS, pelacak HTTP redirect, TLS, & geolokasi
+│   ├── apk/               # Streaming ZIP, dekripsi ZipCrypto/AES-256, parser AXML, & regex
+│   ├── report/            # Kalkulasi skor, pemetaan MITRE ATT&CK, & ekspor MD/JSON/CSV
+│   ├── custody/           # Manajemen log audit berantai hash & generator sidecar JSON
+│   └── tui/               # Komponen antarmuka dashboard terminal layar penuh
+└── pkg/models/            # Definisi struktur data hasil analisis
 ```
+
+---
+
+## Instalasi & Build
+
+Pastikan **Go 1.23** atau versi yang lebih baru telah terpasang di sistem Anda.
+
+```bash
+# Clone repositori
+git clone https://github.com
+cd sibertrace
+
+# Kompilasi menjadi single binary yang ringan
 go build -trimpath -ldflags="-s -w" -o sibertrace ./cmd/sibertrace
 ```
 
-Persyaratan: Go 1.23 atau lebih baru. Tidak ada dependensi eksternal.
+---
 
-## Pemakaian
+## Panduan Penggunaan
 
-- Triase URL: `sibertrace url https://contoh.id --markdown hasil.md -o hasil.json`
-- Analisis APK: `sibertrace apk ./sampel.apk --markdown laporan.md`
-- Arsip ZIP terenkripsi: `sibertrace apk ./arsip.zip --password infected`
-- Dashboard interaktif: `sibertrace tui ./sampel.apk`
-- Verifikasi laporan: `sibertrace verify hasil.md`
-- Verifikasi rantai log audit: `sibertrace verify --chain`
+### Perintah Dasar
+```bash
+# 1. Triase URL dan ekspor laporan ke Markdown serta JSON
+./sibertrace url https://contoh.id --markdown hasil.md -o hasil.json
 
-Variabel lingkungan `SIBERTRACE_AUDIT_LOG` menentukan lokasi log audit. `NO_COLOR` menonaktifkan warna.
+# 2. Analisis statis berkas APK
+./sibertrace apk ./sampel.apk --markdown laporan.md
 
-## Uji
+# 3. Analisis sampel di dalam arsip ZIP terenkripsi
+./sibertrace apk ./arsip.zip --password infected
 
+# 4. Buka hasil analisis di Dashboard TUI interaktif
+./sibertrace tui ./sampel.apk
+
+# 5. Verifikasi integritas laporan terhadap file sidecar custody
+./sibertrace verify hasil.md
+
+# 6. Verifikasi keutuhan seluruh rantai log audit
+./sibertrace verify --chain
 ```
-go test ./...
+
+### Variabel Lingkungan (*Environment Variables*)
+* `SIBERTRACE_AUDIT_LOG`: Menentukan jalur kustom penyimpanan log audit (default: `~/.sibertrace/audit.jsonl`).
+* `NO_COLOR`: Menjalankan keluaran terminal tanpa kode warna ANSI.
+
+---
+
+## Pengujian (Testing)
+
+Jalankan seluruh rangkaian *unit test* bawaan dengan perintah:
+
+```bash
+go test -v ./...
 ```
 
-Test yang tersedia: skor APK, ZipCrypto (round-trip), parser AXML, deteksi perubahan pada log audit, aturan URL, dan PBKDF2 terhadap vektor RFC 6070. Dekripsi WinZip AES end-to-end masih perlu arsip uji dari `7z` sungguhan.
+Cakupan pengujian saat ini meliputi: logika penilaian skor APK, enkripsi/dekripsi *round-trip* ZipCrypto, *parser* biner AXML, deteksi perubahan pada rantai log audit, aturan ekstraksi URL, serta validasi PBKDF2 terhadap vektor standar RFC 6070.
 
-## Keamanan dan etika penggunaan
+---
 
-- Gunakan hanya pada target dan barang bukti yang Anda miliki izin atau kewenangan hukum untuk menganalisis.
-- Jalankan analisis sampel berbahaya di lingkungan terisolasi (VM tanpa akses jaringan produksi). Analisis statis tidak menjalankan file, tetapi tetap berisiko jika file dibuka dengan aplikasi lain.
-- Jangan menaruh sampel, laporan, atau log audit di repositori. `.gitignore` sudah mengecualikannya.
-- Log audit mencatat host, user, dan path kerja. Sensor sebelum dibagikan.
+## Batasan & Catatan Teknis
 
-## Struktur
+* **Format Arsip:** Hanya mendukung kontainer ZIP (ZipCrypto dan WinZip AES). Format arsip `.7z` maupun `.rar` tidak didukung.
+* **Analisis Statis Murni:** *String* atau muatan berbahaya yang dienkripsi, dipecah, atau dibentuk secara dinamis saat aplikasi berjalan (*runtime*) tidak akan terdeteksi.
+* **Pemindaian DEX:** *Parser* struktur biner DEX belum tersedia; berkas `classes.dex` saat ini dipindai menggunakan pencocokan pola (*regex*) pada aliran *byte* mentah sehingga berpotensi memunculkan *false positive*.
+* **Kompatibilitas AES:** Dekripsi WinZip AES *end-to-end* masih memerlukan pengujian tambahan menggunakan arsip uji yang dibuat langsung oleh utilitas `7z` standar.
+* **Ketergantungan Layanan Eksternal:** Fitur geolokasi bergantung pada [ip-api.com](http://ip-api.com), di mana versi gratisnya menggunakan protokol HTTP dan ditujukan khusus untuk penggunaan non-komersial.
 
-```
-cmd/sibertrace/        CLI: url, apk, tui, verify
-internal/scanner/      DNS, HTTP, TLS, geolokasi, normalisasi URL
-internal/apk/          pemindaian ZIP streaming, aturan regex, parser AXML, arsip terenkripsi
-internal/report/       skor, verdict, pemetaan MITRE, ekspor Markdown/JSON/CSV
-internal/custody/      log audit berantai hash dan sidecar
-internal/tui/          dashboard layar penuh
-pkg/models/            struktur data hasil
-```
+---
+
+## Keamanan & Etika Penggunaan
+
+1. **Otorisasi Hukum:** Gunakan perangkat ini hanya pada infrastruktur, tautan, atau barang bukti digital yang Anda miliki izin resmi atau kewenangan hukum untuk menganalisisnya.
+2. **Isolasi Lingkungan:** Selalu jalankan analisis sampel mencurigakan di dalam lingkungan terisolasi (*Virtual Machine* atau *sandbox* tanpa akses ke jaringan produksi). Meskipun SiberTrace hanya membaca berkas secara statis, risiko eksekusi tidak sengaja oleh sistem operasi tetap ada.
+3. **Kebersihan Repositori:** Jangan pernah mengunggah sampel *malware*, laporan insiden, atau log audit ke repositori publik (sudah dicegah secara bawaan melalui `.gitignore`).
+4. **Privasi Log Audit:** Berkas `audit.jsonl` mencatat nama *host*, nama pengguna sistem (*user*), dan direktori kerja. Pastikan informasi sensitif tersebut telah disensor sebelum membagikan log ke pihak eksternal.
+
+---
 
 ## Lisensi
+
+Proyek ini didistribusikan di bawah lisensi **Apache License 2.0**. Lihat berkas [`LICENSE`](LICENSE) untuk informasi selengkapnya.
