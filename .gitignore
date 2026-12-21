@@ -1,0 +1,34 @@
+# Binary hasil build
+/sibertrace
+/sibertrace-dash
+/sibertrace-*
+*.exe
+
+# Laporan dan keluaran analisis
+sibertrace-*.md
+sibertrace-*.json
+sibertrace-*.csv
+*.custody.json
+hasil*.md
+hasil*.json
+laporan*.md
+laporan*.json
+
+# Sampel dan barang bukti (JANGAN PERNAH di-commit)
+*.apk
+*.zip
+*.7z
+*.dex
+sampel/
+samples/
+uji_*/
+
+# Log audit dan data lokal
+audit.jsonl
+.sibertrace/
+
+# Sistem
+.DS_Store
+*.tmp
+.sibertrace-*.tmp
+showcase_etle.html

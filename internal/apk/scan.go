@@ -1,0 +1,175 @@
+package apk
+
+import (
+	"archive/zip"
+	"context"
+	"fmt"
+	"io"
+	"runtime"
+	"sort"
+	"sync"
+	"time"
+
+	"sibertrace/pkg/models"
+)
+
+const (
+	chunkSize     = 64 << 10 // ukuran potongan baca per iterasi
+	overlapSize   = 4 << 10  // overlap agar pola yang terpotong batas potongan tetap tertangkap
+	maxEntryBytes = 1 << 30  // batas pemindaian per entri (1 GiB) sebagai pelindung terhadap zip bomb
+)
+
+// Analyze membuka berkas APK dari disk secara read-only lalu memindainya.
+func Analyze(ctx context.Context, path string) (*models.APKReport, error) {
+	hs, err := computeHashes(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, fmt.Errorf("buka %s sebagai arsip ZIP/APK: %w", path, err)
+	}
+	defer zr.Close()
+
+	rep := newReport(path, hs)
+	if err := scanZip(ctx, &zr.Reader, rep); err != nil {
+		return nil, err
+	}
+	return rep, nil
+}
+
+// newReport membuat laporan dasar dengan hash barang bukti.
+func newReport(file string, hs Hashes) *models.APKReport {
+	return &models.APKReport{
+		File:        file,
+		Size:        hs.Size,
+		MD5:         hs.MD5,
+		SHA256:      hs.SHA256,
+		GeneratedAt: time.Now().UTC(),
+	}
+}
+
+// scanZip memindai seluruh entri zr secara paralel dan mengisi temuan pada rep.
+// Sumber zr bisa berkas di disk atau buffer di memori.
+func scanZip(ctx context.Context, zr *zip.Reader, rep *models.APKReport) error {
+	agg := newAggregator()
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+
+	jobs := make(chan *zip.File)
+	workers := min(max(runtime.NumCPU(), 1), 8)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				n, err := scanEntry(ctx, f, agg)
+				mu.Lock()
+				if err != nil {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %v", f.Name, err))
+				} else {
+					rep.EntriesScanned++
+					rep.BytesScanned += n
+					if f.UncompressedSize64 > maxEntryBytes {
+						rep.Errors = append(rep.Errors,
+							fmt.Sprintf("%s: melebihi %d byte, hanya bagian awal yang dipindai", f.Name, maxEntryBytes))
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+
+feed:
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		select {
+		case jobs <- f:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("analisis APK dibatalkan: %w", err)
+	}
+	sort.Strings(rep.Errors)
+	rep.Findings = agg.findings()
+	return nil
+}
+
+// scanEntry membuka satu entri ZIP dan memindainya sebagai aliran.
+func scanEntry(ctx context.Context, f *zip.File, agg *aggregator) (int64, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return 0, fmt.Errorf("buka entri: %w", err)
+	}
+	defer rc.Close()
+	return scanStream(ctx, f.Name, io.LimitReader(rc, maxEntryBytes), agg)
+}
+
+// scanStream memindai pembacaan secara bertahap dengan sliding window.
+// Memori yang dipakai konstan (sekitar chunkSize+overlapSize) tanpa bergantung pada ukuran entri.
+func scanStream(ctx context.Context, name string, r io.Reader, agg *aggregator) (int64, error) {
+	buf := make([]byte, chunkSize)
+	window := make([]byte, 0, chunkSize+overlapSize)
+	var total int64
+
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			window = append(window, buf[:n]...)
+			scanWindow(name, window, agg)
+			if len(window) > overlapSize {
+				window = append(window[:0], window[len(window)-overlapSize:]...)
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, fmt.Errorf("baca %s: %w", name, rerr)
+		}
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+	}
+}
+
+// scanWindow menjalankan seluruh rule pada tampilan raw dan tampilan UTF-16LE yang dinarrow.
+func scanWindow(entry string, w []byte, agg *aggregator) {
+	views := [2][]byte{w, narrowUTF16LE(w)}
+	for _, v := range views {
+		for i := range rules {
+			r := &rules[i]
+			for _, m := range r.re.FindAll(v, -1) {
+				if val, ok := r.accept(string(m)); ok {
+					agg.add(r.category, r.severity, val, entry)
+				}
+			}
+		}
+	}
+}
+
+// narrowUTF16LE mengambil karakter ASCII dari pola UTF-16LE (ASCII diikuti 0x00).
+// Format ini dipakai AndroidManifest.xml biner (AXML) untuk menyimpan string.
+func narrowUTF16LE(b []byte) []byte {
+	out := make([]byte, 0, len(b)/2+1)
+	for i := 0; i < len(b); {
+		if i+1 < len(b) && b[i+1] == 0 && b[i] >= 0x20 && b[i] < 0x7f {
+			out = append(out, b[i])
+			i += 2
+			continue
+		}
+		out = append(out, '\n')
+		i++
+	}
+	return out
+}
