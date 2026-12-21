@@ -2,6 +2,7 @@ package apk
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -14,9 +15,11 @@ import (
 )
 
 const (
-	chunkSize     = 64 << 10 // ukuran potongan baca per iterasi
-	overlapSize   = 4 << 10  // overlap agar pola yang terpotong batas potongan tetap tertangkap
-	maxEntryBytes = 1 << 30  // batas pemindaian per entri (1 GiB) sebagai pelindung terhadap zip bomb
+	chunkSize        = 64 << 10 // ukuran potongan baca per iterasi
+	overlapSize      = 4 << 10  // overlap agar pola yang terpotong batas potongan tetap tertangkap
+	maxEntryBytes    = 1 << 30  // batas pemindaian per entri (1 GiB) sebagai pelindung terhadap zip bomb
+	maxManifestBytes = 8 << 20  // batas ukuran AndroidManifest.xml yang dimuat ke memori untuk diurai
+	manifestName     = "AndroidManifest.xml"
 )
 
 // Analyze membuka berkas APK dari disk secara read-only lalu memindainya.
@@ -65,17 +68,21 @@ func scanZip(ctx context.Context, zr *zip.Reader, rep *models.APKReport) error {
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				n, err := scanEntry(ctx, f, agg)
+				n, warn, err := scanEntry(ctx, f, agg)
 				mu.Lock()
-				if err != nil {
+				switch {
+				case err != nil:
 					rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %v", f.Name, err))
-				} else {
+				default:
 					rep.EntriesScanned++
 					rep.BytesScanned += n
 					if f.UncompressedSize64 > maxEntryBytes {
 						rep.Errors = append(rep.Errors,
 							fmt.Sprintf("%s: melebihi %d byte, hanya bagian awal yang dipindai", f.Name, maxEntryBytes))
 					}
+				}
+				if warn != "" {
+					rep.Errors = append(rep.Errors, warn)
 				}
 				mu.Unlock()
 			}
@@ -104,14 +111,50 @@ feed:
 	return nil
 }
 
-// scanEntry membuka satu entri ZIP dan memindainya sebagai aliran.
-func scanEntry(ctx context.Context, f *zip.File, agg *aggregator) (int64, error) {
+// scanEntry membuka satu entri ZIP. AndroidManifest.xml diurai lewat parser AXML,
+// entri lain dipindai sebagai aliran. Mengembalikan jumlah byte, peringatan (jika ada), dan error.
+func scanEntry(ctx context.Context, f *zip.File, agg *aggregator) (int64, string, error) {
 	rc, err := f.Open()
 	if err != nil {
-		return 0, fmt.Errorf("buka entri: %w", err)
+		return 0, "", fmt.Errorf("buka entri: %w", err)
 	}
 	defer rc.Close()
-	return scanStream(ctx, f.Name, io.LimitReader(rc, maxEntryBytes), agg)
+
+	if f.Name == manifestName {
+		return scanManifest(ctx, f.Name, rc, agg)
+	}
+	n, err := scanStream(ctx, f.Name, io.LimitReader(rc, maxEntryBytes), agg)
+	return n, "", err
+}
+
+// scanManifest memuat manifest ke memori, mengambil izin lewat parser AXML,
+// lalu tetap menjalankan pemindaian byte untuk indikator lain (URL, IP, nomor telepon).
+// Jika parser gagal, izin tetap diambil dari pemindaian byte dan peringatan dicatat.
+func scanManifest(ctx context.Context, name string, r io.Reader, agg *aggregator) (int64, string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxManifestBytes+1))
+	if err != nil {
+		return 0, "", fmt.Errorf("baca manifest: %w", err)
+	}
+	if len(data) > maxManifestBytes {
+		return 0, "", fmt.Errorf("manifest melebihi %d byte", maxManifestBytes)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
+
+	var warn string
+	perms, perr := ParseManifestPermissions(data)
+	if perr != nil {
+		warn = fmt.Sprintf("%s: parser AXML gagal, izin diambil dari pemindaian byte: %v", name, perr)
+	}
+	for _, p := range perms {
+		if reDangerousPerm.FindString(p) == p {
+			agg.add("dangerous_permission", models.SeverityHigh, p, name)
+		}
+	}
+
+	scanWindow(name, data, agg)
+	return int64(len(data)), warn, nil
 }
 
 // scanStream memindai pembacaan secara bertahap dengan sliding window.
@@ -149,6 +192,9 @@ func scanWindow(entry string, w []byte, agg *aggregator) {
 	for _, v := range views {
 		for i := range rules {
 			r := &rules[i]
+			if r.category == "dangerous_permission" && entry != manifestName {
+				continue // izin hanya diambil dari AndroidManifest.xml
+			}
 			for _, m := range r.re.FindAll(v, -1) {
 				if val, ok := r.accept(string(m)); ok {
 					agg.add(r.category, r.severity, val, entry)
@@ -173,3 +219,6 @@ func narrowUTF16LE(b []byte) []byte {
 	}
 	return out
 }
+
+// bytesReader dipakai untuk menguji scanManifest dengan buffer di memori.
+var _ = bytes.NewReader
